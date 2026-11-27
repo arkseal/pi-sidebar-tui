@@ -6,11 +6,12 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
-- **Active runtime**: The sidebar time stat now counts active agent runs instead of process uptime. Idle/offline time and blocking user prompts are excluded.
-- **Durable totals**: The All-time stats grid persists runtime, token/cache usage, cost, turns, last-turn duration, and last measured speed across restarts, reloads, and new sessions. Atomic per-writer snapshots support concurrent Pi instances without overwriting totals.
+- **Active runtime**: Time counts active work by the main agent and its tracked subagents, with overlapping work counted once. Idle/offline time and blocking user prompts without active subagents are excluded.
+- **Per-session totals**: Runtime, token/cache usage, cost, turns, last-turn duration, and last measured speed persist across restarts and reloads of the same session. New sessions and forks do not inherit these totals. Legacy pooled totals are ignored.
 
 ### Fixed
 
+- Live speed includes thinking and streamed tool arguments, shows fractional rates, and refreshes throughout generation.
 - Replaying a resumed session no longer adds cache-write tokens repeatedly. History seeds persistent totals only once, and model turns are counted consistently.
 - Child-agent usage is not persisted twice, and sidebar render hooks are released explicitly during shutdown/reload.
 - Page scrolling shortcuts use Pi's canonical `pageUp` / `pageDown` key IDs.

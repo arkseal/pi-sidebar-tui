@@ -130,7 +130,9 @@ export function renderSessionPanel(ctx: SidebarContext, width: number): string[]
   // Col1: time, last, speed, turns, left
   // Col2: in, out, total, cache, cost
   const elapsed = Math.max(0, ctx.activeRunMs ?? 0);
-  const avgTps = ctx.liveTps ?? ctx.lastTps;
+  const speed = ctx.liveTps ?? ctx.lastTps;
+  const speedText = speed === null ? NA
+    : `${ctx.liveTps === null ? "" : "~"}${Number(speed.toPrecision(2))} tok/s`;
   const tokenTotal = ctx.tokensIn + ctx.tokensOut + ctx.cacheRead + ctx.cacheWrite;
   const totalIn = ctx.tokensIn + ctx.cacheRead;
   const cacheHitPct = totalIn > 0 ? Math.round((ctx.cacheRead / totalIn) * 100) : null;
@@ -144,7 +146,7 @@ export function renderSessionPanel(ctx: SidebarContext, width: number): string[]
   const col1: [string, string, string][] = [
     ["time", formatDuration(elapsed), COLORS.muted],
     ["last", ctx.lastTurnMs !== null ? formatDuration(ctx.lastTurnMs) : NA, COLORS.muted],
-    ["speed", avgTps !== null ? `${avgTps} tok/s` : NA, COLORS.muted],
+    ["speed", speedText, COLORS.muted],
     ["turns", ctx.turnCount > 0 ? String(ctx.turnCount) : NA, COLORS.muted],
     ["left", leftValue, leftColor],
   ];

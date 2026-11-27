@@ -16,7 +16,7 @@ Displays a real-time sidebar panel inside the pi terminal UI showing session met
 - Auto-compact status indicator
 - Persistent all-time token input/output totals, cost, cache hit percentage, and model-turn count
 - Runtime, usage, last-turn duration, and last measured speed survive closing Pi, `/reload`, and new sessions
-- Live tokens-per-second (tok/s) via 2-second sliding window
+- Live estimated tokens per second (tok/s) for text, thinking, and tool arguments
 - Session ID display
 - Theme-aware colors (delegates to pi Theme API when available)
 
@@ -79,13 +79,15 @@ Set custom session title:
 
 ## Persistent Stats
 
-The **All-time / Tokens** grid is cumulative across top-level Pi sessions and workspaces using the same agent directory. Model, context usage, context-pace estimates, active tools, and the live streaming speed remain session-specific.
+The **All-time / Tokens** grid totals work done in the current Pi session. Reopening or reloading that session restores its runtime, tokens, cache, cost, turn count, last-turn duration, and last measured speed. New sessions and forks do not inherit another session's totals.
 
-`time` counts the main agent's active runs (including model requests and tool execution), pauses for blocking user prompts, and stops when the run ends or is aborted. It never includes time spent idle at the editor or time while Pi is closed. `last` is the last model turn's duration; `speed` shows live tok/s while streaming, otherwise the last measured speed.
+`time` counts wall-clock time while the main agent (including its tools) or any of its tracked subagents is working. Overlap counts once: two subagents running for the same hour add one hour. Waiting at the editor, waiting for a blocking user prompt with no subagents running, and time while Pi is closed do not count. Background subagent runtime and usage require an integration such as `pi-opencode-subagents` that reports session-scoped activity and usage. `last` is the last model turn's duration; `speed` shows an estimated rate while streaming and uses provider-reported output tokens for the completed rate. Tool execution time does not count toward generation speed.
 
-Stats are saved under `<agent-dir>/sidebar-stats/` (normally `~/.pi/agent/sidebar-stats/`) after usage/turn updates, at run end, every 10 seconds during active work, and on clean shutdown. Atomic per-process snapshots prevent parallel Pi instances from overwriting each other's contributions; totals are combined at startup. Child-agent usage reported to the parent is not also persisted by the child. A forced kill can lose work since the latest checkpoint, but cannot add offline time.
+`left` is a live estimate of how many more model turns fit in the current context window at the recent rate of context growth. `≈12t` means about 12 turns, `∞` means recent samples show no net growth, and `—` means there is not enough data. It is not a token allowance or a prediction of exactly when auto-compaction will run.
 
-On the first run only, usage and model-turn counts from the current session branch seed the totals. Older active runtime cannot be reconstructed reliably and starts at zero. Reloading/resuming history never counts that usage twice. Damaged snapshot files are skipped, and write failures warn without breaking the sidebar.
+Stats are saved in per-session subdirectories under `<agent-dir>/sidebar-stats/` (normally `~/.pi/agent/sidebar-stats/`) after usage/turn updates, at run end, every 10 seconds during active work, and on clean shutdown. A forced kill can lose work since the latest checkpoint, but cannot add offline time. Sessions started without a session file keep stats only in memory.
+
+On first use, recorded assistant usage and model-turn counts seed the totals from the session's own history. Legacy totals pooled across sessions cannot be split back out and are ignored. Older active runtime cannot be reconstructed reliably and starts at zero. Damaged snapshot files are skipped, and write failures warn without breaking the sidebar.
 
 To reset the totals, close all Pi instances and remove the stats directory. Set `PI_SIDEBAR_STATS_DIR` to use a different storage location.
 
@@ -97,7 +99,7 @@ To reset the totals, close all Pi instances and remove the stats directory. Set 
 | `PI_SIDEBAR_SCROLL_SPEED` | `1` | Number of lines to scroll per wheel/trackpad tick in fullscreen mode (1–20). |
 | `PI_SIDEBAR_MOMENTUM` | `1` | Enable scroll momentum/velocity acceleration and inertial glide (`1`/`true` or `0`/`false`). |
 | `PI_SIDEBAR_SUBAGENTS` | `1` | Show dynamic subagents panel in sidebar (`1`/`true` or `0`/`false`). |
-| `PI_SIDEBAR_STATS_DIR` | `<agent-dir>/sidebar-stats/` | Persistent cumulative stats directory; respects `PI_CODING_AGENT_DIR` by default. |
+| `PI_SIDEBAR_STATS_DIR` | `<agent-dir>/sidebar-stats/` | Persistent per-session stats directory; respects `PI_CODING_AGENT_DIR` by default. |
 
 ## Requirements
 

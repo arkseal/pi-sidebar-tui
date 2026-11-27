@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -33,17 +33,26 @@ export function sidebarStatsDir(): string {
   return join(expandHome(root), "sidebar-stats");
 }
 
+export interface SidebarStatsOptions {
+  /** Persistent session ID, or null for an in-memory tracker. */
+  sessionId: string | null;
+  directory?: string;
+  now?: () => number;
+}
+
 /**
- * Each extension runtime saves only its own contribution. Atomic per-writer
- * snapshots avoid lost updates when several Pi processes are open at once.
+ * Each runtime saves only its own contribution to the current session. Atomic
+ * per-writer snapshots avoid lost updates when several Pi processes are open.
  * Open timer timestamps are never stored, so downtime cannot become runtime.
  */
 export class SidebarStatsTracker {
-  private readonly directory: string;
+  private readonly directory: string | null;
   private readonly fileName = `${randomUUID()}.json`;
   private readonly now: () => number;
   private readonly base = emptySidebarStats();
   private readonly own = emptySidebarStats();
+  private readonly background = new Set<string>();
+  private foreground = false;
   private startedAt: number | null = null;
   private dirty = true;
   private stored = false;
@@ -52,9 +61,13 @@ export class SidebarStatsTracker {
   private lastTurnAt = 0;
   private latestMetricAt = 0;
 
-  constructor(options: { directory?: string; now?: () => number } = {}) {
-    this.directory = options.directory ?? sidebarStatsDir();
+  constructor(options: SidebarStatsOptions) {
+    this.directory = options.sessionId === null ? null : join(
+      options.directory ?? sidebarStatsDir(),
+      createHash("sha256").update(options.sessionId).digest("hex"),
+    );
     this.now = options.now ?? (() => performance.now());
+    if (this.directory === null) return;
     let files: string[];
     try { files = readdirSync(this.directory).filter(f => f.endsWith(".json")).sort(); }
     catch { return; }
@@ -82,6 +95,7 @@ export class SidebarStatsTracker {
   }
 
   get hasStoredStats(): boolean { return this.stored; }
+  get isRunning(): boolean { return this.startedAt !== null; }
 
   get snapshot(): SidebarStats {
     const result = emptySidebarStats();
@@ -137,17 +151,35 @@ export class SidebarStatsTracker {
   }
 
   startRun(): void {
-    if (this.startedAt === null) this.startedAt = this.now();
+    this.foreground = true;
+    this.updateActivity();
   }
 
   stopRun(): void {
-    this.checkpoint();
-    this.startedAt = null;
+    this.foreground = false;
+    this.updateActivity();
+  }
+
+  backgroundStart(id: string): void {
+    this.background.add(id);
+    this.updateActivity();
+  }
+
+  backgroundEnd(id: string): void {
+    this.background.delete(id);
+    this.updateActivity();
+  }
+
+  /** End and checkpoint all activity sources before shutting down. */
+  stopAll(): void {
+    this.foreground = false;
+    this.background.clear();
+    this.updateActivity();
   }
 
   save(): boolean {
     this.checkpoint();
-    if (!this.dirty) return true;
+    if (this.directory === null || !this.dirty) return true;
     const target = join(this.directory, this.fileName);
     const temporary = `${target}.tmp`;
     try {
@@ -163,6 +195,16 @@ export class SidebarStatsTracker {
     } catch {
       try { unlinkSync(temporary); } catch { /* Best-effort temporary cleanup. */ }
       return false;
+    }
+  }
+
+  /** Count elapsed time once across the union of active sources. */
+  private updateActivity(): void {
+    if (this.foreground || this.background.size > 0) {
+      if (this.startedAt === null) this.startedAt = this.now();
+    } else if (this.startedAt !== null) {
+      this.checkpoint();
+      this.startedAt = null;
     }
   }
 

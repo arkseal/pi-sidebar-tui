@@ -22,36 +22,8 @@ let todosMax = initialSettings.todosMax;
 let scrollSpeed = initialSettings.scrollSpeed ?? 1;
 let momentumEnabled = initialSettings.momentum ?? true;
 let subagentsEnabled = initialSettings.subagents ?? true;
-let currentPi: ExtensionAPI | null = null;
-let sessionManager: any = null;
-let sessionTitle: string | null = null;
-let todos: TodoItem[] = [];
-let currentModel: string | null = null;
-let thinkingLevel: string | null = null;
-let contextTokens: number | null = null;
-let contextPercent: number | null = null;
-let contextWindow: number | null = null;
-let statsTracker: SidebarStatsTracker | null = null;
-let activeTool: { name: string; startedAt: number } | null = null;
-let autoCompactEnabled: boolean | null = null;
-let modelProvider: string | null = null;
-let turnStartMs: number | null = null;
-let msgStartMs: number | null = null;
-let liveTps: number | null = null;
-let ctxSamples: CtxSample[] = [];
-let tpsSamples: { t: number; tokens: number }[] = [];
 const CTX_SAMPLE_MAX = 10;
 const TPS_WINDOW_MS = 2000;
-let sessionTimerHandle: ReturnType<typeof setInterval> | null = null;
-let unsubscribeMcpStatus: (() => void) | null = null;
-let unsubscribeSubagentStats: (() => void) | null = null;
-let cavemanLevel: string | null = null;
-let cavemanFrame = 0;
-let cavemanTimer: ReturnType<typeof setInterval> | null = null;
-let cavemanCfg: CavemanConfig = { defaultLevel: "full", showStatus: true, present: false };
-let agentActive = false;
-let activityFrame = 0;
-let activityTimer: ReturnType<typeof setInterval> | null = null;
 
 function inferThinkingLevel(sm: any): string | null {
   try {
@@ -123,72 +95,6 @@ function inferSessionTitle(sm: any): string | null {
   return null;
 }
 
-function refreshCavemanLevel(): void {
-  const branch = sessionManager?.getBranch?.() ?? [];
-  cavemanLevel = resolveCavemanLevel(branch, cavemanCfg);
-}
-
-function buildSidebarContext(cwd: string | undefined): SidebarContext {
-  const ws = getWorkspaceData(cwd);
-  return {
-    sessionTitle,
-    sessionId: sessionManager?.getSessionId?.() ?? null,
-    todos,
-    todosMax,
-    branch: ws.branch,
-    aheadCount: ws.aheadCount,
-    untrackedCount: ws.untrackedCount,
-    workspaceFiles: ws.files,
-    cwd,
-    model: currentModel,
-    thinkingLevel,
-    contextTokens,
-    contextPercent,
-    contextWindow,
-    ...(statsTracker?.snapshot ?? emptySidebarStats()),
-    activeTool,
-    autoCompactEnabled,
-    mcpServers: getMcpServers(currentPi?.getAllTools?.()),
-    modelProvider,
-    cavemanLevel,
-    cavemanFrame,
-    agentActive,
-    spinnerFrame: activityFrame,
-    liveTps,
-    ctxSamples,
-    showSubagents: subagentsEnabled,
-  };
-}
-
-function recordCtxSample(tokens: number): void {
-  const turnCount = statsTracker?.snapshot.turnCount ?? 0;
-  const last = ctxSamples[ctxSamples.length - 1];
-  if (last && last.turns === turnCount) {
-    last.tokens = tokens; // dedupe: one sample per turn
-  } else {
-    ctxSamples.push({ tokens, turns: turnCount });
-    if (ctxSamples.length > CTX_SAMPLE_MAX) ctxSamples.shift();
-  }
-}
-
-function updateContextUsage(ctx: any): void {
-  try {
-    const usage = ctx.getContextUsage?.();
-    if (usage) {
-      contextTokens = typeof usage.tokens === "number" ? usage.tokens : null;
-      contextPercent = typeof usage.percent === "number" ? usage.percent : null;
-      contextWindow = typeof usage.contextWindow === "number" ? usage.contextWindow : null;
-      if (contextTokens !== null) recordCtxSample(contextTokens);
-    }
-    const model = ctx.model;
-    if (model?.name) currentModel = model.name;
-    else if (model?.id) currentModel = model.id;
-    modelProvider = (model as any)?.provider ?? (model as any)?.backend ?? null;
-  } catch {
-    // ignore
-  }
-}
-
 export function applyScrollSpeed(tui: any, speed: number): void {
   if (tui && typeof speed === "number" && speed >= 1) {
     try {
@@ -213,7 +119,123 @@ export function ensureFullscreenTuiMode(ctx: any): boolean {
 }
 
 export default function piSidebar(pi: ExtensionAPI) {
-  currentPi = pi;
+  let sessionManager: any = null;
+  let sessionTitle: string | null = null;
+  let todos: TodoItem[] = [];
+  let currentModel: string | null = null;
+  let thinkingLevel: string | null = null;
+  let contextTokens: number | null = null;
+  let contextPercent: number | null = null;
+  let contextWindow: number | null = null;
+  let statsTracker: SidebarStatsTracker | null = null;
+  let activeTool: { name: string; startedAt: number } | null = null;
+  let autoCompactEnabled: boolean | null = null;
+  let modelProvider: string | null = null;
+  let turnStartMs: number | null = null;
+  let msgStartMs: number | null = null;
+  let outputChars = 0;
+  let firstOutputMs: number | null = null;
+  let firstOutputChars = 0;
+  let ctxSamples: CtxSample[] = [];
+  let ctxSampleTurn = 0;
+  let tpsSamples: { t: number; chars: number }[] = [];
+  let sessionTimerHandle: ReturnType<typeof setInterval> | null = null;
+  let unsubscribeMcpStatus: (() => void) | null = null;
+  let unsubscribeSubagentStats: (() => void) | null = null;
+  let unsubscribeSubagentActivity: (() => void) | null = null;
+  let cavemanLevel: string | null = null;
+  let cavemanFrame = 0;
+  let cavemanTimer: ReturnType<typeof setInterval> | null = null;
+  let cavemanCfg: CavemanConfig = { defaultLevel: "full", showStatus: true, present: false };
+  let agentActive = false;
+  let activityFrame = 0;
+  let activityTimer: ReturnType<typeof setInterval> | null = null;
+
+  function resetGeneration(): void {
+    msgStartMs = null;
+    firstOutputMs = null;
+    firstOutputChars = 0;
+    outputChars = 0;
+    tpsSamples = [];
+  }
+
+  function getLiveTps(): number | null {
+    const oldest = tpsSamples[0];
+    const latest = tpsSamples.at(-1);
+    if (!oldest || !latest || latest.t <= oldest.t) return null;
+    const elapsed = performance.now() - oldest.t;
+    return ((latest.chars - oldest.chars) / 4) / (elapsed / 1000);
+  }
+
+  function refreshCavemanLevel(): void {
+    const branch = sessionManager?.getBranch?.() ?? [];
+    cavemanLevel = resolveCavemanLevel(branch, cavemanCfg);
+  }
+
+  function buildSidebarContext(cwd: string | undefined): SidebarContext {
+    const ws = getWorkspaceData(cwd);
+    const stats = statsTracker?.snapshot ?? emptySidebarStats();
+    return {
+      sessionTitle,
+      sessionId: sessionManager?.getSessionId?.() ?? null,
+      todos,
+      todosMax,
+      branch: ws.branch,
+      aheadCount: ws.aheadCount,
+      untrackedCount: ws.untrackedCount,
+      workspaceFiles: ws.files,
+      cwd,
+      model: currentModel,
+      thinkingLevel,
+      contextTokens,
+      contextPercent,
+      contextWindow,
+      ...stats,
+      activeTool,
+      autoCompactEnabled,
+      mcpServers: getMcpServers(pi.getAllTools?.()),
+      modelProvider,
+      cavemanLevel,
+      cavemanFrame,
+      agentActive,
+      spinnerFrame: activityFrame,
+      lastTps: msgStartMs === null ? stats.lastTps : null,
+      liveTps: getLiveTps(),
+      ctxSamples,
+      showSubagents: subagentsEnabled,
+    };
+  }
+
+  function recordCtxSample(tokens: number): void {
+    const last = ctxSamples[ctxSamples.length - 1];
+    if (last && last.turns === ctxSampleTurn) {
+      last.tokens = tokens; // dedupe: one sample per turn
+    } else {
+      ctxSamples.push({ tokens, turns: ctxSampleTurn });
+      if (ctxSamples.length > CTX_SAMPLE_MAX) ctxSamples.shift();
+    }
+  }
+
+  function updateContextUsage(ctx: any): void {
+    try {
+      const usage = ctx.getContextUsage?.();
+      if (usage) {
+        contextTokens = typeof usage.tokens === "number" ? usage.tokens : null;
+        contextPercent = typeof usage.percent === "number" ? usage.percent : null;
+        const nextWindow = typeof usage.contextWindow === "number" ? usage.contextWindow : null;
+        if (contextWindow !== nextWindow) ctxSamples = [];
+        contextWindow = nextWindow;
+        if (contextTokens !== null) recordCtxSample(contextTokens);
+      }
+      const model = ctx.model;
+      if (model?.name) currentModel = model.name;
+      else if (model?.id) currentModel = model.id;
+      modelProvider = model?.provider ?? model?.backend ?? null;
+    } catch {
+      // ignore
+    }
+  }
+
   let currentCwd: string | undefined = process.cwd();
   let requestRender: (() => void) | null = null;
   let tuiRef: any = null;
@@ -296,8 +318,10 @@ export default function piSidebar(pi: ExtensionAPI) {
     );
   };
 
-  pi.on("session_start", async (_event, ctx) => {
+  pi.on("session_start", async (event, ctx) => {
     sessionManager = ctx.sessionManager;
+    const ownerSessionId = ctx.sessionManager.getSessionId?.();
+    const persistent = !!ctx.sessionManager.getSessionFile?.();
     sessionTitle = ctx.sessionManager.getSessionName() ?? inferSessionTitle(ctx.sessionManager) ?? null;
     // Seed todos from session history so the panel is correct on resume/branch
     // (pi-todo stores a full snapshot in each `todo` tool result's details).
@@ -308,19 +332,21 @@ export default function piSidebar(pi: ExtensionAPI) {
     contextPercent = null;
     contextWindow = null;
     ctxSamples = [];
+    ctxSampleTurn = 0;
     agentActive = false;
     uiPromptDepth = 0;
     statsSaveWarningShown = false;
-    // Child agents report their usage to the parent. Persisting both the child
-    // and the parent's subagent:stats event would double-count global totals.
-    statsTracker = Number(process.env.PI_SUBAGENT_DEPTH ?? 0) > 0 ? null : new SidebarStatsTracker();
+    // A child reports usage to the session that launched it.
+    statsTracker = Number(process.env.PI_SUBAGENT_DEPTH ?? 0) > 0
+      ? null : new SidebarStatsTracker({ sessionId: persistent ? ownerSessionId ?? null : null });
     cavemanCfg = loadCavemanConfig();
     refreshCavemanLevel();
     stopCavemanAnim();
     if (sessionTimerHandle) { clearInterval(sessionTimerHandle); sessionTimerHandle = null; }
     // Checkpoint active work, including non-TUI runs. No idle/offline time is saved.
     sessionTimerHandle = setInterval(() => {
-      if (agentActive) {
+      if (statsTracker?.isRunning) {
+        if (ownerSessionId) pi.events?.emit?.("subagent:stats:flush", { sessionId: ownerSessionId });
         saveStats(ctx);
         requestRender?.();
       }
@@ -328,17 +354,20 @@ export default function piSidebar(pi: ExtensionAPI) {
     sessionTimerHandle.unref?.();
     activeTool = null;
     turnStartMs = null;
-    msgStartMs = null;
-    liveTps = null;
-    tpsSamples = [];
+    resetGeneration();
     autoCompactEnabled = (ctx as any).settingsManager?.getCompactionSettings?.()?.enabled ?? null;
-    // Bootstrap once from the current branch. Never replay history into durable
-    // totals on /reload, /resume, or /new; that would count the same usage twice.
+    // Bootstrap once from this session's history, including inactive branches.
+    // Forked files contain earlier entries copied from the parent for context,
+    // not work done in this session.
     if (statsTracker && !statsTracker.hasStoredStats) {
-      for (const e of (ctx.sessionManager.getBranch?.() ?? [])) {
-        const m = (e as any).message;
-        if ((e as any).type !== "message" || m?.role !== "assistant") continue;
-        statsTracker.addUsage(m.usage ?? {});
+      const header = ctx.sessionManager.getHeader?.();
+      const forkedAt = header?.parentSession ? Date.parse(header.timestamp) : null;
+      const entries = event.reason === "fork" ? []
+        : ctx.sessionManager.getEntries?.() ?? ctx.sessionManager.getBranch?.() ?? [];
+      for (const entry of entries) {
+        if (forkedAt !== null && Date.parse(entry.timestamp) <= forkedAt) continue;
+        if (entry.type !== "message" || entry.message.role !== "assistant") continue;
+        statsTracker.addUsage(entry.message.usage ?? {});
         statsTracker.incrementTurns();
       }
     }
@@ -350,33 +379,45 @@ export default function piSidebar(pi: ExtensionAPI) {
     // Session history is authoritative for resumed sessions; fall back to live API
     thinkingLevel = inferThinkingLevel(ctx.sessionManager) ?? pi.getThinkingLevel?.() ?? null;
 
-    // Subagent totals are durable even when the sidebar is hidden or in JSON mode.
-    if (unsubscribeSubagentStats) { unsubscribeSubagentStats(); unsubscribeSubagentStats = null; }
-    if (pi.events) {
+    // Track the work in the launching session, even with the sidebar hidden or
+    // after the main agent has gone idle. Unscoped events cannot be attributed.
+    unsubscribeSubagentStats?.();
+    unsubscribeSubagentActivity?.();
+    if (pi.events && ownerSessionId && statsTracker) {
       unsubscribeSubagentStats = pi.events.on("subagent:stats", (data: any) => {
-        const st = data?.stats;
-        if (st) {
-          statsTracker?.addUsage({
-            input: st.tokensIn, output: st.tokensOut,
-            cacheRead: st.cacheRead, cacheWrite: st.cacheWrite,
-            cost: { total: st.cost },
-          });
-          saveStats(ctx);
-          requestRender?.();
-        }
+        if (data?.sessionId !== ownerSessionId || !data.stats || !statsTracker) return;
+        const st = data.stats;
+        statsTracker.addUsage({
+          input: st.tokensIn, output: st.tokensOut,
+          cacheRead: st.cacheRead, cacheWrite: st.cacheWrite,
+          cost: { total: st.cost },
+        });
+        saveStats(ctx);
+        requestRender?.();
       });
+      unsubscribeSubagentActivity = pi.events.on("subagent:activity", (data: any) => {
+        if (data?.sessionId !== ownerSessionId || typeof data.id !== "string" || !statsTracker) return;
+        if (data.active === true) statsTracker.backgroundStart(data.id);
+        else if (data.active === false) statsTracker.backgroundEnd(data.id);
+        else return;
+        saveStats(ctx);
+        requestRender?.();
+      });
+      pi.events.emit?.("subagent:activity:request", { sessionId: ownerSessionId });
     }
 
     const hasUI = (ctx as any).hasUI;
     if (!hasUI) return;
 
     const ui = (ctx as any).ui;
-    let renderTick = 0;
+    let renderPending = false;
 
     const scheduleRender = () => {
-      const tick = ++renderTick;
+      if (renderPending) return;
+      renderPending = true;
       setTimeout(() => {
-        if (tick === renderTick) {
+        renderPending = false;
+        if (requestRender === scheduleRender) {
           if (compositorRef) {
             compositorRef.paint();
           } else {
@@ -465,7 +506,11 @@ export default function piSidebar(pi: ExtensionAPI) {
   });
 
   pi.on("session_shutdown", async (_event, ctx) => {
-    statsTracker?.stopRun();
+    statsTracker?.stopAll();
+    // Ask for observed usage before detaching, regardless of whether the
+    // producer's shutdown handler runs before or after this one.
+    const ownerSessionId = ctx.sessionManager.getSessionId?.();
+    if (statsTracker && ownerSessionId) pi.events?.emit?.("subagent:stats:flush", { sessionId: ownerSessionId });
     saveStats(ctx);
     statsTracker = null;
     uiPromptDepth = 0;
@@ -479,16 +524,15 @@ export default function piSidebar(pi: ExtensionAPI) {
     if (sessionTimerHandle) { clearInterval(sessionTimerHandle); sessionTimerHandle = null; }
     if (unsubscribeMcpStatus) { unsubscribeMcpStatus(); unsubscribeMcpStatus = null; }
     if (unsubscribeSubagentStats) { unsubscribeSubagentStats(); unsubscribeSubagentStats = null; }
+    if (unsubscribeSubagentActivity) { unsubscribeSubagentActivity(); unsubscribeSubagentActivity = null; }
     stopCavemanAnim();
     stopActivityAnim();
     agentActive = false;
     cavemanLevel = null;
     activeTool = null;
     turnStartMs = null;
-    msgStartMs = null;
-    liveTps = null;
+    resetGeneration();
     ctxSamples = [];
-    tpsSamples = [];
     sessionTitle = null;
     todos = [];
     contextTokens = null;
@@ -550,55 +594,51 @@ export default function piSidebar(pi: ExtensionAPI) {
   });
 
   pi.on("message_start", async (event) => {
-    if ((event as any).message?.role === "assistant") {
-      msgStartMs = Date.now();
-      liveTps = null;
-      tpsSamples = [];
-    }
+    if (event.message.role !== "assistant") return;
+    resetGeneration();
+    msgStartMs = performance.now();
+    requestRender?.();
   });
 
   pi.on("message_update", async (event) => {
-    if ((event as any).message?.role !== "assistant") return;
-    if (msgStartMs === null) msgStartMs = Date.now();
-    const now = Date.now();
-    // prefer usage.output; fall back to char count / 4
-    const usageOut = (event as any).message?.usage?.output ?? 0;
-    const textLen = ((event as any).message?.content as any[] | undefined)
-      ?.filter((c: any) => c.type === "text")
-      .reduce((s: number, c: any) => s + (c.text?.length ?? 0), 0) ?? 0;
-    const tokens = usageOut > 0 ? usageOut : Math.round(textLen / 4);
-    if (tokens > 0) {
-      tpsSamples.push({ t: now, tokens });
-      // drop samples outside the window
-      while (tpsSamples.length > 1 && now - tpsSamples[0].t > TPS_WINDOW_MS) {
-        tpsSamples.shift();
-      }
-      if (tpsSamples.length >= 2) {
-        const oldest = tpsSamples[0];
-        const dt = now - oldest.t;
-        const dk = tokens - oldest.tokens;
-        if (dt > 0 && dk > 0) {
-          liveTps = Math.round(dk / (dt / 1000));
-          requestRender?.();
-        }
-      }
+    const delta = event.assistantMessageEvent;
+    if (event.message.role !== "assistant" || !delta) return;
+    if (delta.type !== "text_delta" && delta.type !== "thinking_delta" && delta.type !== "toolcall_delta") return;
+    if (!delta.delta.length) return;
+
+    const now = performance.now();
+    msgStartMs ??= now;
+    firstOutputMs ??= now;
+    outputChars += delta.delta.length;
+    if (now === firstOutputMs) firstOutputChars = outputChars;
+    const latest = tpsSamples.at(-1);
+    if (latest?.t === now) latest.chars = outputChars;
+    else tpsSamples.push({ t: now, chars: outputChars });
+    // Keep the sample before the window so sparse streams still have a baseline.
+    while (tpsSamples.length > 2 && tpsSamples[1].t <= now - TPS_WINDOW_MS) {
+      tpsSamples.shift();
     }
+    requestRender?.();
   });
 
   pi.on("message_end", async (event, ctx) => {
-    currentCwd = (ctx as any).cwd;
-    const usage = (event as any).message?.usage;
-    if (usage && (event as any).message?.role === "assistant") {
-      // Reported usage can still be billable on an aborted/failed response.
-      statsTracker?.addUsage(usage);
-      const out = usage.output ?? 0;
-      const elapsed = msgStartMs !== null ? Date.now() - msgStartMs : null;
-      if (elapsed !== null && elapsed > 50 && out > 0) {
-        statsTracker?.setLastTps(Math.round(out / (elapsed / 1000)));
+    currentCwd = ctx.cwd;
+    if (event.message.role === "assistant") {
+      const usage = event.message.usage;
+      if (usage) {
+        // Reported usage can still be billable on an aborted/failed response.
+        statsTracker?.addUsage(usage);
+        const lastOutput = tpsSamples.at(-1);
+        const lastDeltaMs = lastOutput && firstOutputMs !== null ? lastOutput.t - firstOutputMs : 0;
+        const streamedShare = outputChars > 0 ? (outputChars - firstOutputChars) / outputChars : 0;
+        const elapsed = lastDeltaMs > 0 ? lastDeltaMs / streamedShare
+          : msgStartMs === null ? 0 : performance.now() - msgStartMs;
+        if (elapsed > 50 && usage.output > 0) {
+          statsTracker?.setLastTps(usage.output / (elapsed / 1000));
+        }
+        saveStats(ctx);
       }
-      liveTps = null;
-      msgStartMs = null;
-      saveStats(ctx);
+      resetGeneration();
     }
     requestRender?.();
   });
@@ -609,6 +649,7 @@ export default function piSidebar(pi: ExtensionAPI) {
 
   pi.on("turn_end", async (_event, ctx) => {
     currentCwd = (ctx as any).cwd;
+    ctxSampleTurn++;
     updateContextUsage(ctx);
     invalidateWorkspaceCache();
     refreshCavemanLevel();
@@ -630,26 +671,32 @@ export default function piSidebar(pi: ExtensionAPI) {
     invalidateWorkspaceCache();
     stopCavemanAnim();
     agentActive = false;
+    resetGeneration();
     stopActivityAnim();
     requestRender?.();
   });
+
+  const resetContextPace = (_event: unknown, ctx: any) => {
+    ctxSamples = [];
+    updateContextUsage(ctx);
+    requestRender?.();
+  };
+  pi.on("session_compact", resetContextPace);
+  pi.on("session_tree", resetContextPace);
 
   pi.on("model_select", async (event, ctx) => {
     const m = (event as any).model;
     if (m?.name) currentModel = m.name;
     else if (m?.id) currentModel = m.id;
-    msgStartMs = null;
-    liveTps = null;
-    tpsSamples = [];
-    updateContextUsage(ctx);
-    requestRender?.();
+    resetGeneration();
+    resetContextPace(event, ctx);
   });
 
   pi.on("agent_start", async (_event, ctx) => {
     currentCwd = (ctx as any).cwd;
     if (uiPromptDepth === 0) statsTracker?.startRun();
     turnStartMs = null;
-    msgStartMs = null;
+    resetGeneration();
     updateContextUsage(ctx);
     refreshCavemanLevel();
     startCavemanAnim();
@@ -678,6 +725,7 @@ export default function piSidebar(pi: ExtensionAPI) {
     statsTracker?.stopRun();
     saveStats(ctx);
     agentActive = false;
+    resetGeneration();
     activeTool = null;
     stopActivityAnim();
     stopCavemanAnim();
